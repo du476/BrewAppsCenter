@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+APP_TARGET="/Applications/BrewAppsCenter.app"
+
+# Gracefully terminate any running BrewAppsCenter instance before upgrading
+if /usr/bin/pgrep -x "BrewAppsCenter" >/dev/null 2>&1; then
+  /usr/bin/osascript -e 'tell application "BrewAppsCenter" to quit' >/dev/null 2>&1 || true
+  /bin/sleep 1
+  if /usr/bin/pgrep -x "BrewAppsCenter" >/dev/null 2>&1; then
+    /usr/bin/pkill -x "BrewAppsCenter" >/dev/null 2>&1 || true
+  fi
+fi
+
+# Remove previous app bundle so no stale files remain
+if [ -d "$APP_TARGET" ]; then
+  /bin/rm -rf "$APP_TARGET"
+fi
+
+exit 0

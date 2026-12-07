@@ -141,11 +141,11 @@ final class BrewAppsCenterTests: XCTestCase {
 
         XCTAssertEqual(journal.phase, .completed, "迁移应成功完成，错误：\(journal.errorMessage ?? "无")")
 
-        // 验证 1：源盘实体应用已替换为指向外接盘的启动器软链（供 macOS 应用启动台与聚焦搜索检索），外接盘物理目录存在新包且 xattr 完整保留
+        // 验证 1：源盘实体应用已彻底移除（不再在 /Applications 顶层残留软链，避免 macOS 聚焦搜索双图标），外接盘物理目录存在新包且 xattr 完整保留
         let oldAppPath = "\(env.sysAppsDir)/Demo Editor.app"
         let newPhysicalAppPath = "\(env.ssdPhysicalAppsDir)/Demo Editor.app"
-        XCTAssertTrue(SymlinkResolver.isSymbolicLink(atPath: oldAppPath), "源 /Applications 下应自动保留指向外接盘的顶层 .app 软链以供聚焦搜索识别")
-        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: oldAppPath), newPhysicalAppPath)
+        XCTAssertFalse(SymlinkResolver.isSymbolicLink(atPath: oldAppPath), "迁往外接盘后不应在 /Applications 顶层额外创建 .app 软链，以免与外接盘 Spotlight 索引冲突产生双图标")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldAppPath), "源盘 /Applications 下的旧实体应用应已被安全移除")
         XCTAssertFalse(SymlinkResolver.isSymbolicLink(atPath: newPhysicalAppPath))
         XCTAssertTrue(FileManager.default.fileExists(atPath: "\(newPhysicalAppPath)/Contents/Info.plist"))
         XCTAssertEqual(readXattr(path: newPhysicalAppPath, name: "com.brewappscenter.testxattr"), "preserved-ok")
@@ -284,7 +284,341 @@ final class BrewAppsCenterTests: XCTestCase {
         )
     }
 
-    // MARK: - 5. 本机 `/opt/homebrew` 真实环境只读扫描验证
+    // MARK: - 5. 启动自愈防误删目标盘原有同名应用回归测试
+
+    func testStartupRecoveryNeverDeletesPreexistingTargetAppWhenInterruptedInPrecheckingOrRollingBack() throws {
+        let fm = FileManager.default
+        let storageDir = tempRootURL.appendingPathComponent("RecoveryPrecheckGuard", isDirectory: true)
+        let sourceAppsDir = tempRootURL.appendingPathComponent("SourceApps", isDirectory: true).path
+        let targetAppsDir = tempRootURL.appendingPathComponent("TargetApps", isDirectory: true).path
+        try fm.createDirectory(atPath: "\(sourceAppsDir)/Demo.app/Contents", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(targetAppsDir)/Demo.app/Contents", withIntermediateDirectories: true)
+        try "source-marker".write(toFile: "\(sourceAppsDir)/Demo.app/Contents/marker.txt", atomically: true, encoding: .utf8)
+        try "preexisting-target-marker".write(toFile: "\(targetAppsDir)/Demo.app/Contents/marker.txt", atomically: true, encoding: .utf8)
+
+        let sourcePath = "\(sourceAppsDir)/Demo.app"
+        let targetPath = "\(targetAppsDir)/Demo.app"
+        let stagingPath = "\(targetAppsDir)/.Demo.app.migrating"
+
+        let engine = MigrationEngine(
+            storageDirectoryURL: storageDir,
+            applicationsRootPath: sourceAppsDir,
+            executor: PrivilegedExecutor(allowAdminPrompt: false),
+            enableSystemRefresh: false
+        )
+
+        // 场景 A：模拟旧版本在 .prechecking 阶段（不含 promotedTargetPaths / metadataModified 字段）崩溃落盘
+        try fm.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        let legacyPrecheckingJSON = """
+        [
+          {
+            "id": "\(UUID().uuidString)",
+            "packageToken": "demo",
+            "packageDisplayName": "Demo",
+            "brewPrefix": "/opt/homebrew",
+            "sourceVolumeName": "Macintosh HD",
+            "targetVolumeName": "SSD",
+            "sourceAppDir": "\(sourceAppsDir)",
+            "targetAppDir": "\(targetAppsDir)",
+            "estimatedSizeBytes": 1024,
+            "phase": "1/8 环境与运行态预检",
+            "startedAt": "2026-12-06T08:00:00Z",
+            "bundleMappings": [
+              {
+                "bundleName": "Demo.app",
+                "caskroomSymlinkPath": "/opt/homebrew/Caskroom/demo/1.0/Demo.app",
+                "sourceConfiguredPath": "\(sourcePath)",
+                "sourcePhysicalPath": "\(sourcePath)",
+                "targetConfiguredPath": "\(targetPath)",
+                "targetPhysicalPath": "\(targetPath)",
+                "stagingPhysicalPath": "\(stagingPath)"
+              }
+            ],
+            "symlinkSnapshots": [],
+            "replacedLauncherSymlinks": []
+          }
+        ]
+        """
+        let journalFile = storageDir.appendingPathComponent("migration_journals.json")
+        try legacyPrecheckingJSON.write(to: journalFile, atomically: true, encoding: .utf8)
+
+        let recoveredPrecheck = engine.recoverIncompleteJournalsOnStartup()
+        XCTAssertEqual(recoveredPrecheck.count, 1)
+        XCTAssertEqual(recoveredPrecheck[0].phase, .failed)
+        XCTAssertTrue(fm.fileExists(atPath: "\(targetPath)/Contents/marker.txt"), "目标盘原本就存在的同名 App 绝对不可被启动自愈误删")
+        XCTAssertEqual(try String(contentsOfFile: "\(targetPath)/Contents/marker.txt", encoding: .utf8), "preexisting-target-marker")
+        XCTAssertTrue(fm.fileExists(atPath: "\(sourcePath)/Contents/marker.txt"))
+
+        // 场景 B：模拟旧版本预检抛出 targetPathAlreadyExists 后，在写入 .rollingBack 瞬间崩溃落盘
+        let legacyRollingBackJSON = legacyPrecheckingJSON.replacingOccurrences(
+            of: "1/8 环境与运行态预检",
+            with: "异常自动回滚中"
+        )
+        try legacyRollingBackJSON.write(to: journalFile, atomically: true, encoding: .utf8)
+
+        let recoveredRollingBack = engine.recoverIncompleteJournalsOnStartup()
+        XCTAssertEqual(recoveredRollingBack.count, 1)
+        XCTAssertTrue(fm.fileExists(atPath: "\(targetPath)/Contents/marker.txt"), "旧版 .rollingBack 未上架日志也不得误删目标盘已有同名 App")
+
+        // 场景 C：模拟在 .cloningBundle 阶段中断（仅有 .migrating 暂存包，尚未上架目标路径）
+        try fm.createDirectory(atPath: "\(stagingPath)/Contents", withIntermediateDirectories: true)
+        let cloningEntry = MigrationJournalEntry(
+            packageToken: "demo",
+            packageDisplayName: "Demo",
+            brewPrefix: "/opt/homebrew",
+            sourceVolumeName: "Macintosh HD",
+            targetVolumeName: "SSD",
+            sourceAppDir: sourceAppsDir,
+            targetAppDir: targetAppsDir,
+            estimatedSizeBytes: 1024,
+            phase: .cloningBundle,
+            bundleMappings: [
+                BundleMigrationMapping(
+                    bundleName: "Demo.app",
+                    bundleIdentifier: "com.example.demo",
+                    caskroomSymlinkPath: "/opt/homebrew/Caskroom/demo/1.0/Demo.app",
+                    sourceConfiguredPath: sourcePath,
+                    sourcePhysicalPath: sourcePath,
+                    targetConfiguredPath: targetPath,
+                    targetPhysicalPath: targetPath,
+                    stagingPhysicalPath: stagingPath
+                )
+            ],
+            promotedTargetPaths: [],
+            metadataModified: false
+        )
+        engine.saveJournals([cloningEntry])
+
+        let recoveredCloning = engine.recoverIncompleteJournalsOnStartup()
+        XCTAssertEqual(recoveredCloning.count, 1)
+        XCTAssertEqual(recoveredCloning[0].phase, .rolledBackSafe)
+        XCTAssertFalse(fm.fileExists(atPath: stagingPath), "暂存的 .migrating 目录应被清理")
+        XCTAssertTrue(fm.fileExists(atPath: "\(targetPath)/Contents/marker.txt"), "未记录在 promotedTargetPaths 中的目标路径绝不可删除")
+
+        // 场景 D：预检阶段中断且下次启动时源盘离线（source 不存在、target 存在原有同名应用），不得误判为 .completed
+        let offlineSourcePrecheckEntry = MigrationJournalEntry(
+            packageToken: "demo",
+            packageDisplayName: "Demo",
+            brewPrefix: "/opt/homebrew",
+            sourceVolumeName: "OfflineDisk",
+            targetVolumeName: "SSD",
+            sourceAppDir: "/Volumes/__OfflineDisk__/Apps",
+            targetAppDir: targetAppsDir,
+            estimatedSizeBytes: 1024,
+            phase: .prechecking,
+            bundleMappings: [
+                BundleMigrationMapping(
+                    bundleName: "Demo.app",
+                    bundleIdentifier: "com.example.demo",
+                    caskroomSymlinkPath: "/opt/homebrew/Caskroom/demo/1.0/Demo.app",
+                    sourceConfiguredPath: "/Volumes/__OfflineDisk__/Apps/Demo.app",
+                    sourcePhysicalPath: "/Volumes/__OfflineDisk__/Apps/Demo.app",
+                    targetConfiguredPath: targetPath,
+                    targetPhysicalPath: targetPath,
+                    stagingPhysicalPath: stagingPath
+                )
+            ],
+            promotedTargetPaths: [],
+            metadataModified: false
+        )
+        engine.saveJournals([offlineSourcePrecheckEntry])
+
+        let recoveredOffline = engine.recoverIncompleteJournalsOnStartup()
+        XCTAssertEqual(recoveredOffline.count, 1)
+        XCTAssertEqual(recoveredOffline[0].phase, .failed, "预检阶段中断即使源盘离线也不得误判为已完成")
+        XCTAssertTrue(fm.fileExists(atPath: "\(targetPath)/Contents/marker.txt"))
+    }
+
+    func testStartupRecoveryCleansPromotedTargetBundleAndRestoresLauncherSymlinkAfterStep4() throws {
+        let fm = FileManager.default
+        let storageDir = tempRootURL.appendingPathComponent("RecoveryPromotedCleanup", isDirectory: true)
+        let sourceAppsDir = tempRootURL.appendingPathComponent("SSDApps", isDirectory: true).path
+        let targetAppsDir = tempRootURL.appendingPathComponent("SysApps", isDirectory: true).path
+        try fm.createDirectory(atPath: "\(sourceAppsDir)/Demo.app/Contents", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(targetAppsDir)/Demo.app/Contents", withIntermediateDirectories: true)
+
+        let sourcePath = "\(sourceAppsDir)/Demo.app"
+        let targetPath = "\(targetAppsDir)/Demo.app"
+        let stagingPath = "\(targetAppsDir)/.Demo.app.migrating"
+        try fm.createDirectory(atPath: "\(stagingPath)/Contents", withIntermediateDirectories: true)
+
+        let engine = MigrationEngine(
+            storageDirectoryURL: storageDir,
+            applicationsRootPath: targetAppsDir,
+            executor: PrivilegedExecutor(allowAdminPrompt: false),
+            enableSystemRefresh: false
+        )
+
+        let promotedEntry = MigrationJournalEntry(
+            packageToken: "demo",
+            packageDisplayName: "Demo",
+            brewPrefix: "/opt/homebrew",
+            sourceVolumeName: "SSD",
+            targetVolumeName: "Macintosh HD",
+            sourceAppDir: sourceAppsDir,
+            targetAppDir: targetAppsDir,
+            estimatedSizeBytes: 1024,
+            phase: .verifyingBrewCLI,
+            bundleMappings: [
+                BundleMigrationMapping(
+                    bundleName: "Demo.app",
+                    bundleIdentifier: "com.example.demo",
+                    caskroomSymlinkPath: "/opt/homebrew/Caskroom/demo/1.0/Demo.app",
+                    sourceConfiguredPath: sourcePath,
+                    sourcePhysicalPath: sourcePath,
+                    targetConfiguredPath: targetPath,
+                    targetPhysicalPath: targetPath,
+                    stagingPhysicalPath: stagingPath
+                )
+            ],
+            replacedLauncherSymlinks: [
+                SymlinkSnapshot(linkPath: targetPath, originalTargetPath: sourcePath)
+            ],
+            promotedTargetPaths: [targetPath],
+            metadataModified: false
+        )
+        engine.saveJournals([promotedEntry])
+
+        let recovered = engine.recoverIncompleteJournalsOnStartup()
+        XCTAssertEqual(recovered.count, 1)
+        XCTAssertEqual(recovered[0].phase, .rolledBackSafe)
+        XCTAssertFalse(fm.fileExists(atPath: stagingPath))
+        XCTAssertTrue(SymlinkResolver.isSymbolicLink(atPath: targetPath), "由本次迁移上架的目标包应被移除并还原原有启动器软链")
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: targetPath), sourcePath)
+        XCTAssertTrue(fm.fileExists(atPath: "\(sourcePath)/Contents"))
+    }
+
+    func testPrecheckConflictDoesNotPersistNonTerminalJournalOrDeletePreexistingTargetApp() async throws {
+        let env = try buildMockBrewEnvironment()
+        let fm = FileManager.default
+
+        // 在目标盘提前放置一个原本就存在的同名应用
+        let preexistingTargetApp = "\(env.ssdPhysicalAppsDir)/Demo Editor.app"
+        try fm.createDirectory(atPath: "\(preexistingTargetApp)/Contents", withIntermediateDirectories: true)
+        try "user-existing-app".write(
+            toFile: "\(preexistingTargetApp)/Contents/existing.txt",
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let scanner = env.makeScanner()
+        let demoPkg = try XCTUnwrap(scanner.scanFast().packages.first(where: { $0.token == "demo-editor" }))
+
+        let engine = MigrationEngine(
+            storageDirectoryURL: env.storageDir,
+            applicationsRootPath: env.sysAppsDir,
+            executor: PrivilegedExecutor(allowAdminPrompt: false, customBrewVerifier: { _, _, _ in }),
+            enableSystemRefresh: false
+        )
+
+        let targetLib = InstallLibrary(
+            id: "caskAppDir:\(env.ssdBridgePath)",
+            displayName: "SSD 库",
+            configuredPath: env.ssdBridgePath,
+            resolvedPhysicalPath: env.ssdPhysicalAppsDir,
+            volumeID: "mock-ssd",
+            kind: .caskAppDir,
+            isSymlinkBridge: true,
+            isVolumeMounted: true
+        )
+        let targetVol = StorageVolume(
+            id: "mock-ssd",
+            name: "SSD",
+            mountPoint: env.ssdVolumeDir,
+            isInternal: false,
+            isMounted: true,
+            totalBytes: 500_000_000_000,
+            availableBytes: 400_000_000_000
+        )
+
+        let lock = NSLock()
+        nonisolated(unsafe) var sawPersistedPrechecking = false
+        nonisolated(unsafe) var sawRollingBackPhase = false
+
+        let result = await engine.migrateSinglePackage(
+            package: demoPkg,
+            targetLibrary: targetLib,
+            targetVolume: targetVol,
+            autoQuitRunningApps: false,
+            onProgress: { progressEntry in
+                lock.lock()
+                defer { lock.unlock() }
+                if progressEntry.phase == .prechecking {
+                    if !engine.loadJournals().isEmpty {
+                        sawPersistedPrechecking = true
+                    }
+                }
+                if progressEntry.phase == .rollingBack {
+                    sawRollingBackPhase = true
+                }
+            }
+        )
+
+        XCTAssertEqual(result.phase, .failed)
+        XCTAssertFalse(sawPersistedPrechecking, "预检阶段不得将非终态日志写入磁盘")
+        XCTAssertFalse(sawRollingBackPhase, "预检直接拦截时不得进入 rollingBack 中间态")
+        XCTAssertTrue(fm.fileExists(atPath: "\(preexistingTargetApp)/Contents/existing.txt"))
+        XCTAssertEqual(try String(contentsOfFile: "\(preexistingTargetApp)/Contents/existing.txt", encoding: .utf8), "user-existing-app")
+
+        // 即使再次触发启动自愈，也不会误删目标盘已有同名应用
+        let recoveredAfter = engine.recoverIncompleteJournalsOnStartup()
+        XCTAssertTrue(recoveredAfter.isEmpty)
+        XCTAssertTrue(fm.fileExists(atPath: "\(preexistingTargetApp)/Contents/existing.txt"))
+    }
+
+    // MARK: - 6. 冗余顶层启动软链安全清理测试（防 Spotlight 双图标）
+
+    func testRemoveRedundantApplicationsLauncherSymlinkOnlyRemovesMatchingSymlinks() throws {
+        let fm = FileManager.default
+        let appsDir = tempRootURL.appendingPathComponent("AppsCleanup", isDirectory: true).path
+        let ssdAppsDir = tempRootURL.appendingPathComponent("SSDAppsCleanup", isDirectory: true).path
+        let otherDir = tempRootURL.appendingPathComponent("OtherApps", isDirectory: true).path
+        try fm.createDirectory(atPath: appsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(ssdAppsDir)/Motrix.app", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(otherDir)/Other.app", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(appsDir)/RealLocal.app", withIntermediateDirectories: true)
+
+        let matchingLink = "\(appsDir)/Motrix.app"
+        try fm.createSymbolicLink(atPath: matchingLink, withDestinationPath: "\(ssdAppsDir)/Motrix.app")
+
+        let unrelatedLink = "\(appsDir)/Unrelated.app"
+        try fm.createSymbolicLink(atPath: unrelatedLink, withDestinationPath: "\(otherDir)/Other.app")
+
+        let sysInt = MacSystemIntegration()
+
+        // 命中目标物理路径的软链应被移除
+        XCTAssertTrue(
+            sysInt.removeRedundantApplicationsLauncherSymlink(
+                bundleName: "Motrix.app",
+                matchingTargetPhysicalPaths: ["\(ssdAppsDir)/Motrix.app"],
+                applicationsRootPath: appsDir
+            )
+        )
+        XCTAssertFalse(SymlinkResolver.isSymbolicLink(atPath: matchingLink))
+        XCTAssertTrue(fm.fileExists(atPath: "\(ssdAppsDir)/Motrix.app"), "物理本体必须完好无损")
+
+        // 指向无关路径的软链不得误删
+        XCTAssertFalse(
+            sysInt.removeRedundantApplicationsLauncherSymlink(
+                bundleName: "Unrelated.app",
+                matchingTargetPhysicalPaths: ["\(ssdAppsDir)/Motrix.app"],
+                applicationsRootPath: appsDir
+            )
+        )
+        XCTAssertTrue(SymlinkResolver.isSymbolicLink(atPath: unrelatedLink))
+
+        // 真实本地 .app 目录不得误删
+        XCTAssertFalse(
+            sysInt.removeRedundantApplicationsLauncherSymlink(
+                bundleName: "RealLocal.app",
+                matchingTargetPhysicalPaths: ["\(appsDir)/RealLocal.app"],
+                applicationsRootPath: appsDir
+            )
+        )
+        XCTAssertTrue(fm.fileExists(atPath: "\(appsDir)/RealLocal.app"))
+    }
+
+    // MARK: - 6. 本机 `/opt/homebrew` 真实环境只读扫描验证
 
     func testRealLocalHomebrewReadOnlyScanAccuracy() throws {
         guard FileManager.default.fileExists(atPath: "/opt/homebrew/Caskroom") else {

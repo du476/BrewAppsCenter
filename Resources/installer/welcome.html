@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 13px;
+      line-height: 1.6;
+      color: #1d1d1f;
+      margin: 0;
+      padding: 8px 4px;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { color: #f5f5f7; }
+      .muted { color: #a1a1a6; }
+      .card { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.12); }
+    }
+    h1 {
+      font-size: 18px;
+      font-weight: 600;
+      margin: 0 0 8px 0;
+    }
+    p {
+      margin: 0 0 10px 0;
+    }
+    .muted {
+      color: #6e6e73;
+      font-size: 12px;
+    }
+    .card {
+      background: rgba(0, 0, 0, 0.03);
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin: 10px 0;
+    }
+    ul {
+      margin: 4px 0 0 0;
+      padding-left: 18px;
+    }
+    li {
+      margin: 4px 0;
+    }
+  </style>
+</head>
+<body>
+  <h1>欢迎安装 BrewAppsCenter</h1>
+  <p>BrewAppsCenter 是一款原生 macOS（SwiftUI）多硬盘 Homebrew 软件资产盘点、路径防串盘固化与无损跨盘迁移工具。</p>
+  <div class="card">
+    <strong>核心功能</strong>
+    <ul>
+      <li>双层极速扫描：识别 Cask 与 Formula 实际所在物理磁盘（内置盘 / 外接 SSD），支持外接盘离线盘点。</li>
+      <li>防串盘体检与固化：一键修复缺失 <code>explicit.appdir</code> 的 Cask，避免更新时意外写回系统盘。</li>
+      <li>8 步原子跨盘迁移：保留完整签名与用户数据，自动更新软链与 Homebrew 元数据，失败自动回滚。</li>
+      <li>外接安装库与软链桥管理：在 <code>/Applications</code> 下统一管理外接盘应用目录。</li>
+    </ul>
+  </div>
+  <p class="muted">安装目标：<code>/Applications/BrewAppsCenter.app</code> &nbsp;·&nbsp; 系统要求：macOS 14.0 或更高版本。</p>
+</body>
+</html>

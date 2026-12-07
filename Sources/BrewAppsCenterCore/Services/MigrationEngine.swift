@@ -99,29 +99,70 @@ public struct MigrationEngine: Sendable {
 
         for idx in journals.indices where !journals[idx].phase.isTerminal {
             var entry = journals[idx]
-            let allSourcesExist = entry.bundleMappings.allSatisfy { fm.fileExists(atPath: $0.sourcePhysicalPath) }
-            let allTargetsExist = !entry.bundleMappings.isEmpty && entry.bundleMappings.allSatisfy { fm.fileExists(atPath: $0.targetPhysicalPath) }
+
+            // 预检/排队/写日志阶段尚未向目标路径、暂存目录或 Homebrew 元数据做任何写入：
+            // 绝不可触碰目标盘路径（防止误删目标盘原本就存在的同名 App）或误标为已完成
+            if entry.phase.isPreMutationPhase && entry.promotedTargetPaths.isEmpty && !entry.metadataModified {
+                entry.originalConfigData = nil
+                entry.originalReceiptData = nil
+                entry.originalCaskfileData = nil
+                entry.phase = .failed
+                entry.finishedAt = Date()
+                entry.errorMessage = "检测到上次迁移在预检阶段意外中断，未改动任何应用文件，已安全中止。"
+                journals[idx] = entry
+                recovered.append(entry)
+                changed = true
+                continue
+            }
+
+            let allSourcesExist = !entry.bundleMappings.isEmpty
+                && entry.bundleMappings.allSatisfy { fm.fileExists(atPath: $0.sourcePhysicalPath) }
+            let allTargetsExist = !entry.bundleMappings.isEmpty
+                && entry.bundleMappings.allSatisfy { fm.fileExists(atPath: $0.targetPhysicalPath) }
+            let promotedSet = Set(entry.promotedTargetPaths)
+            let allTargetsPromotedByUs = !entry.bundleMappings.isEmpty
+                && entry.bundleMappings.allSatisfy { promotedSet.contains($0.targetPhysicalPath) }
 
             if allSourcesExist {
-                // 源盘包完好无损：立即回滚所有元数据与软链，清理目标盘临时残留
-                metadataRewriter.restoreRollbackSnapshot(from: entry)
+                // 源盘包完好无损：仅还原已改写的元数据，仅清理暂存目录与明确由本次迁移上架过的目标包
+                if entry.metadataModified {
+                    metadataRewriter.restoreRollbackSnapshot(from: entry)
+                }
                 for mapping in entry.bundleMappings {
                     try? executor.removePath(mapping.stagingPhysicalPath)
-                    if mapping.targetPhysicalPath != mapping.sourcePhysicalPath {
+                    if promotedSet.contains(mapping.targetPhysicalPath),
+                       mapping.targetPhysicalPath != mapping.sourcePhysicalPath {
                         try? executor.removePath(mapping.targetPhysicalPath)
                     }
                 }
+                for launcherSnap in entry.replacedLauncherSymlinks
+                where !fm.fileExists(atPath: launcherSnap.linkPath)
+                    && !SymlinkResolver.isSymbolicLink(atPath: launcherSnap.linkPath, fileManager: fm) {
+                    try? fm.createSymbolicLink(
+                        atPath: launcherSnap.linkPath,
+                        withDestinationPath: launcherSnap.originalTargetPath
+                    )
+                }
+                entry.originalConfigData = nil
+                entry.originalReceiptData = nil
+                entry.originalCaskfileData = nil
                 entry.phase = .rolledBackSafe
                 entry.finishedAt = Date()
                 entry.errorMessage = "检测到上次迁移意外中断，启动自检已自动回滚并清理临时文件，源应用完好无损。"
-            } else if allTargetsExist {
-                // 已执行到步骤 7 清理源盘之后中断：目标盘与元数据均已就位，标记完成
+            } else if allTargetsExist && entry.phase.canSafelyCompleteIfSourceRemoved && allTargetsPromotedByUs {
+                // 仅当已明确完成上架、Brew 元数据改写与官方校验并进入步骤 7/8 后中断，才可判定迁移已完成
                 for mapping in entry.bundleMappings {
                     try? executor.removePath(mapping.stagingPhysicalPath)
                 }
+                entry.originalConfigData = nil
+                entry.originalReceiptData = nil
+                entry.originalCaskfileData = nil
                 entry.phase = .completed
                 entry.finishedAt = Date()
             } else {
+                entry.originalConfigData = nil
+                entry.originalReceiptData = nil
+                entry.originalCaskfileData = nil
                 entry.phase = .failed
                 entry.finishedAt = Date()
                 entry.errorMessage = "检测到上次中断的迁移任务，请手动检查磁盘挂载状态。"
@@ -203,7 +244,9 @@ public struct MigrationEngine: Sendable {
             bundleMappings: mappings
         )
 
-        func persistAndNotify(_ phase: MigrationPhase, error: String? = nil, finished: Bool = false) {
+        var journalPersisted = false
+
+        func notifyProgress(_ phase: MigrationPhase, error: String? = nil, finished: Bool = false) {
             journal.phase = phase
             if let error {
                 journal.errorMessage = error
@@ -211,11 +254,17 @@ public struct MigrationEngine: Sendable {
             if finished {
                 journal.finishedAt = Date()
             }
-            upsertJournal(journal)
             onProgress(journal)
         }
 
-        persistAndNotify(.prechecking)
+        func persistAndNotify(_ phase: MigrationPhase, error: String? = nil, finished: Bool = false) {
+            notifyProgress(phase, error: error, finished: finished)
+            upsertJournal(journal)
+            journalPersisted = true
+        }
+
+        // 预检阶段仅通知 UI，不写入持久化非终态事务日志，避免预检期间中断引发下次启动误清理目标路径
+        notifyProgress(.prechecking)
 
         var promotedTargetPaths: [String] = []
         var metadataModified = false
@@ -285,10 +334,10 @@ public struct MigrationEngine: Sendable {
                 }
             }
 
-            // === 步骤 2：采集快照并写入持久化事务日志 ===
-            persistAndNotify(.writingJournal)
+            // === 步骤 2：预检全部通过后，采集快照并写入持久化事务日志 ===
+            notifyProgress(.writingJournal)
             try metadataRewriter.captureRollbackSnapshot(for: package, into: &journal)
-            upsertJournal(journal)
+            persistAndNotify(.writingJournal)
 
             // === 步骤 3：调用 ditto 无损克隆应用包到目标盘临时目录 ===
             persistAndNotify(.cloningBundle)
@@ -306,18 +355,51 @@ public struct MigrationEngine: Sendable {
                     stagingPhysicalPath: mapping.stagingPhysicalPath,
                     originalSourcePhysicalPath: mapping.sourcePhysicalPath
                 )
-                // 若目标位置（如迁回 /Applications 时）原本有一条指向源包的启动器软链，先移除软链再上架实体包
-                if journal.replacedLauncherSymlinks.contains(where: { $0.linkPath == mapping.targetPhysicalPath }) {
-                    try? fm.removeItem(atPath: mapping.targetPhysicalPath)
+
+                // 上架前再次确认目标路径未被外部并发创建无关同名应用
+                let isKnownLauncherSymlink = journal.replacedLauncherSymlinks.contains { $0.linkPath == mapping.targetPhysicalPath }
+                if isKnownLauncherSymlink {
+                    if SymlinkResolver.isSymbolicLink(atPath: mapping.targetPhysicalPath, fileManager: fm) {
+                        let resolvedDest = SymlinkResolver.resolveChain(mapping.targetPhysicalPath).finalPath
+                        if resolvedDest != mapping.sourcePhysicalPath {
+                            throw MigrationPrecheckError.targetPathAlreadyExists(mapping.targetPhysicalPath)
+                        }
+                        // 若目标位置（如迁回 /Applications 时）原本有一条指向源包的启动器软链，先移除软链再上架实体包
+                        try fm.removeItem(atPath: mapping.targetPhysicalPath)
+                    } else if fm.fileExists(atPath: mapping.targetPhysicalPath) {
+                        throw MigrationPrecheckError.targetPathAlreadyExists(mapping.targetPhysicalPath)
+                    }
+                } else if fm.fileExists(atPath: mapping.targetPhysicalPath)
+                    || SymlinkResolver.isSymbolicLink(atPath: mapping.targetPhysicalPath, fileManager: fm) {
+                    throw MigrationPrecheckError.targetPathAlreadyExists(mapping.targetPhysicalPath)
                 }
-                try executor.promoteStagingBundle(
-                    stagingPhysicalPath: mapping.stagingPhysicalPath,
-                    targetPhysicalPath: mapping.targetPhysicalPath
-                )
-                promotedTargetPaths.append(mapping.targetPhysicalPath)
+
+                // 预写日志：在原子上架前登记目标路径，确保上架瞬间断电后启动自愈能识别该包归属本次迁移
+                if !journal.promotedTargetPaths.contains(mapping.targetPhysicalPath) {
+                    journal.promotedTargetPaths.append(mapping.targetPhysicalPath)
+                    upsertJournal(journal)
+                }
+
+                do {
+                    try executor.promoteStagingBundle(
+                        stagingPhysicalPath: mapping.stagingPhysicalPath,
+                        targetPhysicalPath: mapping.targetPhysicalPath
+                    )
+                    promotedTargetPaths.append(mapping.targetPhysicalPath)
+                } catch {
+                    // 若重命名失败且暂存包仍在，说明目标路径未被本次迁移成功上架，撤回登记以免回滚/自愈误删
+                    if fm.fileExists(atPath: mapping.stagingPhysicalPath) {
+                        journal.promotedTargetPaths.removeAll { $0 == mapping.targetPhysicalPath }
+                        upsertJournal(journal)
+                    } else {
+                        promotedTargetPaths.append(mapping.targetPhysicalPath)
+                    }
+                    throw error
+                }
             }
 
             // === 步骤 5：同步改写 4 处 Homebrew 元数据与软链 ===
+            journal.metadataModified = true
             persistAndNotify(.rewritingBrewMetadata)
             metadataModified = true
             try metadataRewriter.applyMigrationRewrite(for: package, journal: journal)
@@ -342,35 +424,34 @@ public struct MigrationEngine: Sendable {
                 }
             }
 
-            // === 步骤 8：补齐 /Applications 顶层启动器软链，注销旧路径与软链桥重复路径，仅注册唯一规范物理路径 ===
+            // === 步骤 8：清理冗余的 /Applications 顶层软链（防止聚焦搜索双图标），注销已移除旧路径，仅注册与索引唯一规范物理路径 ===
             persistAndNotify(.refreshingSystem)
             var canonicalPhysicalPaths: [String] = []
-            var staleOrBridgePathsToUnregister: [String] = []
+            var stalePathsToUnregister: [String] = []
 
             for mapping in mappings {
                 canonicalPhysicalPaths.append(mapping.targetPhysicalPath)
                 if mapping.sourcePhysicalPath != mapping.targetPhysicalPath {
-                    staleOrBridgePathsToUnregister.append(mapping.sourcePhysicalPath)
+                    stalePathsToUnregister.append(mapping.sourcePhysicalPath)
                 }
-                if mapping.sourceConfiguredPath != mapping.targetPhysicalPath {
-                    staleOrBridgePathsToUnregister.append(mapping.sourceConfiguredPath)
-                }
-                // 关键防重：若目标使用了软链桥（如 /Applications/SSD-Apps/Motrix.app），绝不将其保留在 LaunchServices 中，避免出现双图标
-                if mapping.targetConfiguredPath != mapping.targetPhysicalPath {
-                    staleOrBridgePathsToUnregister.append(mapping.targetConfiguredPath)
+                if mapping.sourceConfiguredPath != mapping.targetPhysicalPath
+                    && mapping.sourceConfiguredPath != mapping.targetConfiguredPath {
+                    stalePathsToUnregister.append(mapping.sourceConfiguredPath)
                 }
 
+                // 方案一防双图标：不在 /Applications 顶层额外创建 <App>.app 软链；
+                // 若此前存在指向旧源包或目标外接盘物理包的遗留顶层软链，一并清理，交由 Spotlight 直接索引外接盘物理包
                 if mapping.targetPhysicalPath != "\(applicationsRootPath)/\(mapping.bundleName)" {
-                    _ = systemIntegration.ensureApplicationsLauncherSymlink(
+                    _ = systemIntegration.removeRedundantApplicationsLauncherSymlink(
                         bundleName: mapping.bundleName,
-                        targetPhysicalAppPath: mapping.targetPhysicalPath,
+                        matchingTargetPhysicalPaths: [mapping.sourcePhysicalPath, mapping.targetPhysicalPath],
                         applicationsRootPath: applicationsRootPath
                     )
                 }
             }
 
             if enableSystemRefresh {
-                systemIntegration.unregisterLaunchServicesPaths(staleOrBridgePathsToUnregister, garbageCollect: true)
+                systemIntegration.unregisterLaunchServicesPaths(stalePathsToUnregister, garbageCollect: true)
                 systemIntegration.refreshLaunchServices(forCanonicalPhysicalAppPaths: canonicalPhysicalPaths)
                 systemIntegration.syncDockIconIfPinned(mappings: mappings)
             }
@@ -385,6 +466,16 @@ public struct MigrationEngine: Sendable {
         } catch {
             // === 异常全自动回滚 ===
             let errMsg = error.localizedDescription
+
+            // 若在预检阶段拦截（尚未持久化非终态日志、未触碰目标文件与元数据），直接落盘终态 failed，避免写入中间 rollingBack 状态
+            if !journalPersisted && promotedTargetPaths.isEmpty && !metadataModified {
+                journal.originalConfigData = nil
+                journal.originalReceiptData = nil
+                journal.originalCaskfileData = nil
+                persistAndNotify(.failed, error: errMsg, finished: true)
+                return journal
+            }
+
             persistAndNotify(.rollingBack, error: errMsg)
 
             if metadataModified {
@@ -400,7 +491,9 @@ public struct MigrationEngine: Sendable {
                     try? executor.removePath(promotedPath)
                 }
             }
-            for launcherSnap in journal.replacedLauncherSymlinks where !fm.fileExists(atPath: launcherSnap.linkPath) {
+            for launcherSnap in journal.replacedLauncherSymlinks
+            where !fm.fileExists(atPath: launcherSnap.linkPath)
+                && !SymlinkResolver.isSymbolicLink(atPath: launcherSnap.linkPath, fileManager: fm) {
                 try? fm.createSymbolicLink(atPath: launcherSnap.linkPath, withDestinationPath: launcherSnap.originalTargetPath)
             }
 

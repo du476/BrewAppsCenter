@@ -81,13 +81,22 @@ public struct MacSystemIntegration: Sendable {
         }
     }
 
-    /// 注销非规范路径（如 `/Applications/SSD-Apps/<App>.app` 父目录软链桥路径或已迁走的旧路径），
-    /// 防止 LaunchServices 将软链桥路径与真实物理路径当成两个独立应用导致「应用 / 聚焦搜索」出现双图标！
+    /// 注销已移除的旧物理路径在 LaunchServices 中的残留记录。
+    /// 注意：`lsregister -u` 会跟随符号链接解析到真实物理包，因此绝不能对指向当前存活实体的软链桥路径（如 `/Applications/SSD-Apps/<App>.app`）执行 `-u`，
+    /// 否则会把外接盘上唯一有效的物理应用从 LaunchServices 误注销！
     public func unregisterLaunchServicesPaths(_ paths: [String], garbageCollect: Bool = false) {
         let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-        guard FileManager.default.isExecutableFile(atPath: lsregisterPath) else { return }
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: lsregisterPath) else { return }
 
+        var unregisteredAny = false
         for path in Set(paths) where !path.isEmpty {
+            // 安全防护：仅注销磁盘上已不存在（或指向死目标）的旧路径，避免误注销仍存活的实体应用
+            let resolved = SymlinkResolver.resolveChain(path)
+            if fm.fileExists(atPath: resolved.finalPath) {
+                continue
+            }
+
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: lsregisterPath)
             proc.arguments = ["-u", path]
@@ -95,9 +104,10 @@ public struct MacSystemIntegration: Sendable {
             proc.standardError = Pipe()
             try? proc.run()
             proc.waitUntilExit()
+            unregisteredAny = true
         }
 
-        if garbageCollect {
+        if garbageCollect && unregisteredAny {
             let gcProc = Process()
             gcProc.executableURL = URL(fileURLWithPath: lsregisterPath)
             gcProc.arguments = ["-gc"]
@@ -105,19 +115,10 @@ public struct MacSystemIntegration: Sendable {
             gcProc.standardError = Pipe()
             try? gcProc.run()
             gcProc.waitUntilExit()
-
-            // 同步通知 macOS Tahoe 应用启动台同步守护进程刷新缓存（无界面闪烁）
-            let syncProc = Process()
-            syncProc.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-            syncProc.arguments = ["appplaceholdersyncd"]
-            syncProc.standardOutput = Pipe()
-            syncProc.standardError = Pipe()
-            try? syncProc.run()
-            syncProc.waitUntilExit()
         }
     }
 
-    /// 仅对唯一规范物理路径调用 `lsregister -f` 与 `mdimport`（绝不对软链桥路径重复注册）
+    /// 仅对唯一规范物理路径调用 `lsregister -f` 与 `mdimport`，交由 Spotlight 对外接盘物理包直接建索引
     public func refreshLaunchServices(forCanonicalPhysicalAppPaths appPaths: [String]) {
         let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         let mdimportPath = "/usr/bin/mdimport"
@@ -144,97 +145,34 @@ public struct MacSystemIntegration: Sendable {
         }
     }
 
-    /// 为位于外接硬盘（非 `/Applications` 直属）的应用在 `/Applications/<App>.app` 建立顶层启动软链，
-    /// 使 macOS「应用 (Apps.app)」与聚焦搜索能够直接发现（注意：lsregister 对顶层 .app 软链会自动解析到真实物理路径，不会产生双图标）
+    /// 清理 `/Applications/<App>.app` 处指向外接盘旧/新物理路径的冗余顶层软链：
+    /// 在 macOS 26/27 中，Spotlight 同时合并 `/Applications` VNODE 扫描与外接盘 `mdquery` 索引，
+    /// 若保留 `/Applications/<App>.app` 顶层软链会导致聚焦搜索出现两个相同应用图标；跨外接盘迁移时也可能残留悬空软链。
     @discardableResult
-    public func ensureApplicationsLauncherSymlink(
+    public func removeRedundantApplicationsLauncherSymlink(
         bundleName: String,
-        targetPhysicalAppPath: String,
+        matchingTargetPhysicalPaths targetPaths: [String],
         applicationsRootPath: String = "/Applications"
-    ) -> String? {
+    ) -> Bool {
         let fm = FileManager.default
         let normRoot = SymlinkResolver.normalizeLexicalPath(applicationsRootPath)
-        let normTarget = SymlinkResolver.normalizeLexicalPath(targetPhysicalAppPath)
         let launcherLinkPath = "\(normRoot)/\(bundleName)"
-
-        if normTarget == launcherLinkPath {
-            return nil
-        }
-        guard fm.fileExists(atPath: normTarget) else {
-            return nil
+        guard SymlinkResolver.isSymbolicLink(atPath: launcherLinkPath, fileManager: fm) else {
+            return false
         }
 
-        if SymlinkResolver.isSymbolicLink(atPath: launcherLinkPath, fileManager: fm) {
-            let chain = SymlinkResolver.resolveChain(launcherLinkPath)
-            if chain.finalPath == normTarget {
-                return launcherLinkPath
-            }
-            if !chain.targetExists || (chain.finalPath as NSString).lastPathComponent == bundleName {
-                try? fm.removeItem(atPath: launcherLinkPath)
-            } else {
-                return nil
-            }
-        } else if fm.fileExists(atPath: launcherLinkPath) {
-            return nil
+        let normalizedTargets = Set(targetPaths.map(SymlinkResolver.normalizeLexicalPath))
+        let chain = SymlinkResolver.resolveChain(launcherLinkPath)
+        guard normalizedTargets.contains(chain.finalPath) else {
+            return false
         }
 
         do {
-            try fm.createSymbolicLink(atPath: launcherLinkPath, withDestinationPath: normTarget)
-            return launcherLinkPath
+            try fm.removeItem(atPath: launcherLinkPath)
+            return true
         } catch {
-            return nil
+            return false
         }
-    }
-
-    /// 扫描所有已挂载的外接盘 Cask 应用：
-    /// 1) 自动补齐缺失的 `/Applications/<App>.app` 顶层软链；
-    /// 2) 自动注销 `/Applications/SSD-Apps/<App>.app` 等父目录软链桥重复注册项并执行 `-gc`，彻底消除聚焦搜索双图标！
-    @discardableResult
-    public func syncAllExternalAppLauncherSymlinks(
-        packages: [BrewPackage],
-        applicationsRootPath: String = "/Applications"
-    ) -> Int {
-        let fm = FileManager.default
-        let normRoot = SymlinkResolver.normalizeLexicalPath(applicationsRootPath)
-        var newlyCreatedCount = 0
-        var canonicalPhysicalPathsToRegister: [String] = []
-        var duplicateBridgePathsToUnregister: [String] = []
-
-        for pkg in packages where pkg.kind == .caskApp && pkg.isVolumeMounted {
-            for bundle in pkg.appBundles {
-                let normPhysical = SymlinkResolver.normalizeLexicalPath(bundle.resolvedPhysicalPath)
-                let normConfigured = SymlinkResolver.normalizeLexicalPath(bundle.configuredTargetPath)
-                let expectedLauncher = "\(normRoot)/\(bundle.bundleName)"
-
-                // 凡是通过软链桥（如 /Applications/SSD-Apps/Motrix.app）配置的包，注销该桥接路径在 LaunchServices 中的独立重复记录
-                if normConfigured != normPhysical {
-                    duplicateBridgePathsToUnregister.append(normConfigured)
-                }
-
-                guard normPhysical != expectedLauncher else { continue }
-
-                let alreadyLinked = SymlinkResolver.isSymbolicLink(atPath: expectedLauncher, fileManager: fm)
-                    && SymlinkResolver.resolveChain(expectedLauncher).finalPath == normPhysical
-                if !alreadyLinked {
-                    if ensureApplicationsLauncherSymlink(
-                        bundleName: bundle.bundleName,
-                        targetPhysicalAppPath: normPhysical,
-                        applicationsRootPath: normRoot
-                    ) != nil {
-                        newlyCreatedCount += 1
-                        canonicalPhysicalPathsToRegister.append(normPhysical)
-                    }
-                }
-            }
-        }
-
-        if !duplicateBridgePathsToUnregister.isEmpty {
-            unregisterLaunchServicesPaths(duplicateBridgePathsToUnregister, garbageCollect: true)
-        }
-        if !canonicalPhysicalPathsToRegister.isEmpty {
-            refreshLaunchServices(forCanonicalPhysicalAppPaths: canonicalPhysicalPathsToRegister)
-        }
-        return newlyCreatedCount
     }
 
     /// 检查用户 macOS Dock（程序坞）是否固定了旧路径下的应用，若命中则无感更新至新路径避免出现问号图标
@@ -269,7 +207,7 @@ public struct MacSystemIntegration: Sendable {
                 if existingNorm == mapping.sourceConfiguredPath
                     || existingNorm == mapping.sourcePhysicalPath
                     || existingReal == mapping.sourcePhysicalPath {
-                    var newURLString = URL(fileURLWithPath: mapping.targetConfiguredPath).absoluteString
+                    var newURLString = URL(fileURLWithPath: mapping.targetPhysicalPath).absoluteString
                     if !newURLString.hasSuffix("/") {
                         newURLString += "/"
                     }

@@ -330,19 +330,6 @@ public final class AppStore {
             self.isScanningFast = false
             self.isEnrichingSizes = true
 
-            // 后台自动为已迁往外接盘但缺失 /Applications/<App>.app 启动器软链的应用（如 Motrix）补齐顶层软链并触发聚焦搜索索引
-            let sysIntegration = self.systemIntegration
-            let fastPackages = fastSnapshot.packages
-            let syncedCount = await Task.detached(priority: .utility) {
-                sysIntegration.syncAllExternalAppLauncherSymlinks(packages: fastPackages)
-            }.value
-            if syncedCount > 0 && self.bannerNotice == nil {
-                self.bannerNotice = BannerNotice(
-                    level: .success,
-                    message: "已自动为 \(syncedCount) 款外接盘应用补齐 /Applications 启动索引软链，现在可在「应用」与聚焦搜索中直接搜到了！"
-                )
-            }
-
             // L2 异步真实体积与离线描述补齐
             let fullSnapshot = await Task.detached(priority: .utility) {
                 await scanner.computeSizesAndDescriptions(

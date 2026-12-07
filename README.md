@@ -26,6 +26,17 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 
 # 一键编译打包签名生成 dist/BrewAppsCenter.app
 ./Scripts/build_app.sh
+
+# 一键生成可安装的 .dmg 磁盘映像与 .pkg 原生安装器（输出到 dist/）
+./Scripts/build_installer.sh
+
+# 打包并直接安装到本机 /Applications/BrewAppsCenter.app
+./Scripts/build_installer.sh --install
 ```
 
-打包完成后可直接双击打开 `dist/BrewAppsCenter.app`，或将其拖入 `/Applications`（或 `/Applications/SSD-Apps`）日常使用。首次执行从 `/Applications` 移出旧包时，请按系统提示在「系统设置 -> 隐私与安全性 -> App 管理」中开启 `BrewAppsCenter` 权限。
+安装包产物说明（位于 `dist/`）：
+- `BrewAppsCenter-<version>.dmg`：标准 macOS 拖拽安装包（含 `Applications` 快捷目录与自定义安装引导图），双击挂载后将 `BrewAppsCenter` 拖入 `Applications` 即可安装；
+- `BrewAppsCenter-<version>.pkg`：标准 macOS 图形化向导安装器，双击按提示即可自动安装至 `/Applications/BrewAppsCenter.app`（支持覆盖升级与自动刷新启动台/聚焦索引）；
+- `BrewAppsCenter-<version>.sha256`：安装包 SHA-256 校验清单。
+
+也可直接将 `dist/BrewAppsCenter.app` 拖入 `/Applications`（或 `/Applications/SSD-Apps`）日常使用。首次执行从 `/Applications` 移出旧包时，请按系统提示在「系统设置 -> 隐私与安全性 -> App 管理」中开启 `BrewAppsCenter` 权限。

@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 13px;
+      line-height: 1.6;
+      color: #1d1d1f;
+      margin: 0;
+      padding: 8px 4px;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { color: #f5f5f7; }
+      .tip { background: rgba(10, 132, 255, 0.14); border-color: rgba(10, 132, 255, 0.35); }
+    }
+    h1 {
+      font-size: 18px;
+      font-weight: 600;
+      margin: 0 0 8px 0;
+    }
+    p {
+      margin: 0 0 10px 0;
+    }
+    .tip {
+      background: rgba(0, 113, 227, 0.07);
+      border: 1px solid rgba(0, 113, 227, 0.22);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <h1>BrewAppsCenter 已安装完成</h1>
+  <p>应用已安装至 <code>/Applications/BrewAppsCenter.app</code>，现在可以通过「应用程序」文件夹、聚焦搜索（Spotlight）或启动台直接打开使用。</p>
+  <div class="tip">
+    <strong>首次使用提示：</strong><br />
+    当首次执行从 <code>/Applications</code> 移出或替换已有应用的迁移操作时，请按系统提示在
+    <strong>「系统设置 → 隐私与安全性 → App 管理」</strong>
+    中开启 <code>BrewAppsCenter</code> 的权限。
+  </div>
+</body>
+</html>
